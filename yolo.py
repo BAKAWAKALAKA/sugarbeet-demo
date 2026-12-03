@@ -196,9 +196,6 @@ def _measure_mask(mask_bool):
         "oriented_minor": float(rh),      # → «высота» поперёк
         "oriented_angle": float(angle),
         "oriented_center": (float(rcx), float(rcy)),
-        # Визуальные хорды — только для draw_mask_chords, не для расчётов
-        "max_h_chord": max_h, "y_of_max_h": y_of_max_h,
-        "max_v_chord": max_v, "x_of_max_v": x_of_max_v,
     }
 
 def draw_extra_labels(frame, result, mask_sizes=None, median_size=None,
@@ -276,8 +273,9 @@ class VideoWorker(QObject):
         self._tracker_yaml = self._tracker_yaml = TRACKER_YAML_PATH
         self._tracker_params = None
         self._timer = None
-    # ── ROI: доли от размера кадра ─────────────────────────────
-    # (0.5, 0.5) — центр кадра. У вас объект правее → cx_center=0.65
+        self._pending_seek = None    # последний запрошенный кадр; -1 применений за такт
+        # ── ROI: доли от размера кадра ─────────────────────────────
+        # (0.5, 0.5) — центр кадра. объект правее → cx_center=0.65
         self.roi_cx = 0.65          # центр ROI по X, 0=левый край, 1=правый
         self.roi_cy = 0.50          # центр ROI по Y
         self.roi_width = 0.40       # ширина ROI (доля от ширины кадра)
@@ -310,7 +308,24 @@ class VideoWorker(QObject):
         self._focus_frames_seen = 0
         self._focus_conf_threshold = 0.70       # только уверенные детекции создают/расширяют якорь
         self._focus_enabled = True
+        
+        # ── Маскирование фона под клубнями ──
+        self._beet_bg_color = (0, 0, 0)         # чёрный фон; альтернатива: (128,128,128) серый
+        self._beet_mask_dilate = 5              # px, расширение маски кучи (чтобы не срезать края)
+        self._beet_max_pile_frac = 0.50         # отбрасывать найденные "объекты" размером ≥ 50% кучи
 
+    def _reset_state(self):
+        self._focus_anchor = None
+        self._focus_frames_seen = 0
+        self._fastsam_contours_cache = []
+        self._fastsam_median_size = None
+        self._fastsam_n_found = 0
+        self._fastsam_last_frame = -999
+        self._frame_counter = 0
+        self._pending_seek = None
+        # счётчики стабильности — сбрасываем, иначе ByteTrack переиспользует ID
+        self._id_stable_counter.clear()
+        self._id_missing_counter.clear()
     
     def _update_stable_ids(self, filtered):
         """Обновляет счётчики стабильности для каждого track_id.
@@ -411,16 +426,15 @@ class VideoWorker(QObject):
         self._focus_frames_seen = 0
 
     def _run_fastsam(self, frame, filtered):
-        """FastSAM на кропе по bbox самой крупной кучи.
-        Маски переносятся обратно в координаты кадра, кэшируются как контуры.
-        Вызывается раз в self._fastsam_interval кадров."""
+        """FastSAM на кропе bbox самой крупной кучи.
+        Фон заливается uniform-цветом по маске кучи, чтобы модель видела только клубни."""
         if not self._use_fastsam or filtered is None or len(filtered.boxes) == 0:
             return
 
         self._ensure_fastsam()
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        # ── 1. Bbox самой крупной кучи ────────────────────────────
+        # ── 1. Bbox самой крупной кучи ──
         areas_boxes = (filtered.boxes.xyxy[:, 2] - filtered.boxes.xyxy[:, 0]) * \
                     (filtered.boxes.xyxy[:, 3] - filtered.boxes.xyxy[:, 1])
         if isinstance(areas_boxes, torch.Tensor):
@@ -429,7 +443,7 @@ class VideoWorker(QObject):
             idx = int(np.argmax(areas_boxes))
         hx1, hy1, hx2, hy2 = map(int, filtered.boxes.xyxy[idx].tolist())
 
-        # ── 2. Кроп с паддингом, обрезанным по границам кадра ─────
+        # ── 2. Кроп с паддингом ──
         pad = 10
         rx1 = max(0, hx1 - pad)
         ry1 = max(0, hy1 - pad)
@@ -440,11 +454,30 @@ class VideoWorker(QObject):
             self._fastsam_n_found = 0
             return
 
-        # ── 3. Инференс FastSAM только на кропе ───────────────────
+        # ── 3. Маскирование фона по маске кучи ──
+        pile_area = 0
+        if filtered.masks is not None and idx < len(filtered.masks.data):
+            m_tensor = filtered.masks.data[idx]
+            m_np = m_tensor.cpu().numpy() if m_tensor.is_cuda else m_tensor.numpy()
+            # маски YOLO при retina_masks=False приходят в imgsz (640) — ресайзим к кадру
+            if m_np.shape != frame.shape[:2]:
+                m_np = cv2.resize(m_np, (frame.shape[1], frame.shape[0]),
+                                interpolation=cv2.INTER_NEAREST)
+            crop_mask = (m_np[ry1:ry2, rx1:rx2] > 0.5).astype(np.uint8)
+            if self._beet_mask_dilate > 0:
+                k = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (self._beet_mask_dilate * 2 + 1, self._beet_mask_dilate * 2 + 1))
+                crop_mask = cv2.dilate(crop_mask, k, iterations=1)
+            pile_area = int(crop_mask.sum())
+            bg = np.full_like(roi_crop, self._beet_bg_color)
+            roi_crop = np.where(crop_mask[..., None].astype(bool), roi_crop, bg)
+
+        # ── 4. Инференс FastSAM ──
         fast_res = self._fastsam(
             roi_crop,
             device=device,
-            retina_masks=True,          # маски в разрешении roi_crop (не imgsz!)
+            retina_masks=True,          # ← ВАЖНО: маски в разрешении roi_crop
             imgsz=self._fastsam_imgsz,
             conf=self._fastsam_conf,
             iou=self._fastsam_iou,
@@ -457,11 +490,9 @@ class VideoWorker(QObject):
             self._fastsam_n_found = 0
             return
 
-        # ── 4. Маски → контуры в координатах полного кадра ────────
-        contours_all = []
-        diameters = []
-        h_roi = ry2 - ry1
-        w_roi = rx2 - rx1
+        # ── 5. Фильтр масок + перенос контуров в кадр ──
+        max_single = pile_area * self._beet_max_pile_frac if pile_area > 0 else float("inf")
+        contours_all, diameters = [], []
 
         for i in range(len(fast_res[0].masks.data)):
             m = fast_res[0].masks.data[i]
@@ -470,8 +501,9 @@ class VideoWorker(QObject):
             area_px = int(m_bool.sum())
             if area_px < self._fastsam_min_area:
                 continue
+            if area_px > max_single:
+                continue   # это сама куча, а не клубень
 
-            # контуры в координатах кропа → сдвигаем на (rx1, ry1)
             cnts, _ = cv2.findContours(
                 m_bool.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for c in cnts:
@@ -484,7 +516,7 @@ class VideoWorker(QObject):
 
         self._fastsam_contours_cache = contours_all
         self._fastsam_median_size = float(np.median(diameters)) if diameters else None
-        self._fastsam_n_found = len(diameters)         # количество клубней
+        self._fastsam_n_found = len(diameters)
     
     def _filter_by_roi(self, result, frame_shape):
         """
@@ -541,6 +573,7 @@ class VideoWorker(QObject):
 
     @Slot(str)
     def load_video(self, path):
+        self._reset_state()
         self._fastsam_contours_cache = []
         self._fastsam_median_size = None
         self._fastsam_last_frame = -999
@@ -572,6 +605,37 @@ class VideoWorker(QObject):
     def _process_frame(self):
         if self._cap is None or not self._cap.isOpened() or self._paused:
             return
+        
+        # ── Seek применяется ВСЕГДА, в том числе на паузе ──
+        if self._pending_seek is not None:
+            target = self._pending_seek
+            self._pending_seek = None
+            self._reset_state()
+            # сброс YOLO-трекера, иначе ByteTrack «держит» старую кучу
+            try:
+                if self._model and self._model.predictor:
+                    for t in self._model.predictor.trackers:
+                        t.reset()
+            except Exception:
+                pass
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+
+            # показать кадр в новой позиции (даже на паузе)
+            ok, frame = self._cap.read()
+            if ok:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                h, w, ch = rgb.shape
+                qimg = QImage(rgb.data, w, h, ch * w,
+                            QImage.Format.Format_RGB888).copy()
+                self.frame_ready.emit(qimg)
+
+            actual = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES))
+            total = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            self.progress_updated.emit(max(0, actual - 1), total)
+
+        if self._paused:
+            return
+        
         ok, frame = self._cap.read()
         if not ok:
             self._paused = True
@@ -581,12 +645,11 @@ class VideoWorker(QObject):
             self._frame_counter += 1
             params = (30, self._conf, 0.8)
             if params != self._tracker_params:
-                #self._tracker_yaml = create_custom_tracker_yaml(*params)
                 self._tracker_params = params
 
             results = self._model.track(
                 frame, persist=True, conf=self._conf, iou=0.5,
-                tracker=self._tracker_yaml, retina_masks=True, verbose=False,
+                tracker=self._tracker_yaml, retina_masks=False, verbose=False, half=True, imgsz=512
             )
             
             filtered = self._filter_by_roi(results[0], frame.shape)
@@ -600,8 +663,7 @@ class VideoWorker(QObject):
             if filtered is not None:
                 self._update_focus_anchor(filtered)
                 mask_sizes = compute_mask_sizes(filtered, frame.shape)
-
-                # ── БЕЗ штатных надписей ultralytics ──────────────────────
+                
                 annotated = filtered.plot(masks=True, labels=False, conf=False)
 
                 # FastSAM раз в N кадров
@@ -631,7 +693,7 @@ class VideoWorker(QObject):
                           QImage.Format.Format_RGB888).copy()
             self.frame_ready.emit(qimg)
 
-            cur = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES))
+            cur = max(0, int(self._cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1)   # ← -1
             total = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
             self.progress_updated.emit(cur, total)
         except Exception as exc:
@@ -687,20 +749,7 @@ class VideoWorker(QObject):
 
     @Slot(int)
     def request_seek(self, frame_idx):
-        if self._cap is None:
-            return
-        self._fastsam_contours_cache = []
-        self._fastsam_median_size = None
-        self._fastsam_last_frame = -999
-        self._frame_counter = 0
-        self._cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
-        # трекер сбрасываем — иначе ID «перескакивают» после перемотки
-        try:
-            if self._model and self._model.predictor:
-                for t in self._model.predictor.trackers:
-                    t.reset()
-        except Exception:
-            pass
+        self._pending_seek = int(frame_idx)
 
     @Slot()
     def stop(self):
@@ -742,10 +791,10 @@ class MainWindow(QMainWindow):
         controls.addWidget(QLabel("Confidence:"))
         self.conf_slider = QSlider(Qt.Orientation.Horizontal)
         self.conf_slider.setRange(1, 100)
-        self.conf_slider.setValue(25)
+        self.conf_slider.setValue(50)
         self.conf_slider.setFixedWidth(200)
         controls.addWidget(self.conf_slider)
-        self.conf_value_label = QLabel("25%")
+        self.conf_value_label = QLabel("50%")
         controls.addWidget(self.conf_value_label)
         controls.addStretch()
         layout.addLayout(controls)
@@ -762,6 +811,7 @@ class MainWindow(QMainWindow):
         self.btn_pause.clicked.connect(self.toggle_pause)
         self.conf_slider.valueChanged.connect(self.on_conf_changed)
         self.seek_slider.sliderMoved.connect(self.worker.request_seek)
+        self.seek_slider.sliderReleased.connect(self._on_seek_released)
         # В MainWindow.__init__, после настройки conf_slider
         self.fastsam_checkbox = QCheckBox("Сегментировать клубни")
         self.fastsam_checkbox.setChecked(False)
@@ -776,6 +826,9 @@ class MainWindow(QMainWindow):
         
         self.fastsam_checkbox.toggled.connect(self.fastsam_toggled)
         self.fastsam_toggled.connect(self.worker.set_use_fastsam)
+
+    def _on_seek_released(self):
+        self.worker.request_seek(self.seek_slider.value())
 
     def open_video(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -810,7 +863,7 @@ class MainWindow(QMainWindow):
         self.video_label.setPixmap(
             pix.scaled(self.video_label.size(),
                        Qt.AspectRatioMode.KeepAspectRatio,
-                       Qt.TransformationMode.SmoothTransformation)
+                       Qt.TransformationMode.FastTransformation)
         )
 
     def update_progress(self, cur, total):
@@ -857,4 +910,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
